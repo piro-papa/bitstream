@@ -243,3 +243,259 @@
       )
       ERR-INVALID-SIGNATURE
     )
+
+    ;; Mathematical balance verification
+    (asserts!
+      (is-eq (get total-deposited channel) (+ final-balance-a final-balance-b))
+      ERR-BALANCE-MISMATCH
+    )
+
+    ;; Atomic settlement execution
+    (if (> final-balance-a u0)
+      (try! (as-contract (stx-transfer? final-balance-a tx-sender tx-sender)))
+      true
+    )
+    (if (> final-balance-b u0)
+      (try! (as-contract (stx-transfer? final-balance-b tx-sender participant-b)))
+      true
+    )
+
+    ;; Channel state cleanup and finalization
+    (map-set payment-channels channel-key
+      (merge channel {
+        is-open: false,
+        balance-a: u0,
+        balance-b: u0,
+        total-deposited: u0,
+        last-update-height: stacks-block-height,
+      })
+    )
+
+    (ok true)
+  )
+)
+
+;; Initiates unilateral closure with Bitcoin-anchored dispute mechanism
+;; Enables force-closure when counterparty becomes unresponsive
+(define-public (initiate-unilateral-close
+    (channel-id (buff 32))
+    (participant-b principal)
+    (claimed-balance-a uint)
+    (claimed-balance-b uint)
+    (state-signature (buff 65))
+    (nonce uint)
+  )
+  (let (
+      (channel-key (create-channel-key channel-id tx-sender participant-b))
+      (channel (unwrap! (map-get? payment-channels channel-key) ERR-CHANNEL-NOT-FOUND))
+      (state-message (concat
+        (concat (concat channel-id (uint-to-buff claimed-balance-a))
+          (uint-to-buff claimed-balance-b)
+        )
+        (uint-to-buff nonce)
+      ))
+    )
+    ;; Security and validity checks
+    (asserts! (is-valid-channel-id channel-id) ERR-INVALID-INPUT)
+    (asserts! (is-valid-signature state-signature) ERR-INVALID-SIGNATURE)
+    (asserts! (get is-open channel) ERR-CHANNEL-CLOSED)
+    (asserts! (>= nonce (get state-nonce channel)) ERR-INVALID-INPUT)
+    (asserts! (is-eq (get dispute-deadline channel) u0) ERR-DISPUTE-PERIOD-ACTIVE)
+
+    ;; Verify initiator's commitment to proposed state
+    (asserts! (verify-signature state-message state-signature tx-sender)
+      ERR-INVALID-SIGNATURE
+    )
+
+    ;; Balance consistency verification
+    (asserts!
+      (is-eq (get total-deposited channel)
+        (+ claimed-balance-a claimed-balance-b)
+      )
+      ERR-BALANCE-MISMATCH
+    )
+
+    ;; Activate challenge period with Bitcoin-anchored timeline
+    (map-set payment-channels channel-key
+      (merge channel {
+        dispute-deadline: (+ stacks-block-height DISPUTE-PERIOD),
+        balance-a: claimed-balance-a,
+        balance-b: claimed-balance-b,
+        state-nonce: nonce,
+        last-update-height: stacks-block-height,
+      })
+    )
+
+    (ok true)
+  )
+)
+
+;; Executes final settlement after successful dispute period
+;; Completes unilateral closure when no challenges were raised
+(define-public (finalize-unilateral-close
+    (channel-id (buff 32))
+    (participant-b principal)
+  )
+  (let (
+      (channel-key (create-channel-key channel-id tx-sender participant-b))
+      (channel (unwrap! (map-get? payment-channels channel-key) ERR-CHANNEL-NOT-FOUND))
+      (final-balance-a (get balance-a channel))
+      (final-balance-b (get balance-b channel))
+    )
+    ;; Validation and timing checks
+    (asserts! (is-valid-channel-id channel-id) ERR-INVALID-INPUT)
+    (asserts! (get is-open channel) ERR-CHANNEL-CLOSED)
+
+    ;; Ensure dispute period has fully elapsed
+    (asserts! (>= stacks-block-height (get dispute-deadline channel))
+      ERR-DISPUTE-PERIOD-ACTIVE
+    )
+    (asserts! (> (get dispute-deadline channel) u0) ERR-INVALID-INPUT)
+
+    ;; Execute final fund distribution
+    (if (> final-balance-a u0)
+      (try! (as-contract (stx-transfer? final-balance-a tx-sender tx-sender)))
+      true
+    )
+    (if (> final-balance-b u0)
+      (try! (as-contract (stx-transfer? final-balance-b tx-sender participant-b)))
+      true
+    )
+
+    ;; Complete channel closure and cleanup
+    (map-set payment-channels channel-key
+      (merge channel {
+        is-open: false,
+        balance-a: u0,
+        balance-b: u0,
+        total-deposited: u0,
+        dispute-deadline: u0,
+        last-update-height: stacks-block-height,
+      })
+    )
+
+    (ok true)
+  )
+)
+
+;; DISPUTE RESOLUTION FUNCTIONS
+
+;; Enables counterparty to challenge fraudulent closure attempts
+;; Provides cryptographic proof of more recent channel state
+(define-public (challenge-closure
+    (channel-id (buff 32))
+    (participant-a principal)
+    (correct-balance-a uint)
+    (correct-balance-b uint)
+    (challenge-signature (buff 65))
+    (higher-nonce uint)
+  )
+  (let (
+      (channel-key (create-channel-key channel-id participant-a tx-sender))
+      (channel (unwrap! (map-get? payment-channels channel-key) ERR-CHANNEL-NOT-FOUND))
+      (challenge-message (concat
+        (concat (concat channel-id (uint-to-buff correct-balance-a))
+          (uint-to-buff correct-balance-b)
+        )
+        (uint-to-buff higher-nonce)
+      ))
+    )
+    ;; Challenge validity verification
+    (asserts! (is-valid-channel-id channel-id) ERR-INVALID-INPUT)
+    (asserts! (is-valid-signature challenge-signature) ERR-INVALID-SIGNATURE)
+    (asserts! (get is-open channel) ERR-CHANNEL-CLOSED)
+    (asserts! (> (get dispute-deadline channel) u0) ERR-INVALID-INPUT)
+    (asserts! (< stacks-block-height (get dispute-deadline channel))
+      ERR-DISPUTE-PERIOD-ACTIVE
+    )
+
+    ;; Verify challenge contains newer state
+    (asserts! (> higher-nonce (get state-nonce channel)) ERR-INVALID-INPUT)
+
+    ;; Verify challenger's signature on newer state
+    (asserts! (verify-signature challenge-message challenge-signature tx-sender)
+      ERR-INVALID-SIGNATURE
+    )
+
+    ;; Balance validation
+    (asserts!
+      (is-eq (get total-deposited channel)
+        (+ correct-balance-a correct-balance-b)
+      )
+      ERR-BALANCE-MISMATCH
+    )
+
+    ;; Update channel state with challenged values and reset dispute period
+    (map-set payment-channels channel-key
+      (merge channel {
+        balance-a: correct-balance-a,
+        balance-b: correct-balance-b,
+        state-nonce: higher-nonce,
+        dispute-deadline: (+ stacks-block-height DISPUTE-PERIOD),
+        last-update-height: stacks-block-height,
+      })
+    )
+
+    (ok true)
+  )
+)
+
+;; READ-ONLY QUERY FUNCTIONS
+
+;; Retrieves complete channel state for monitoring and verification
+(define-read-only (get-channel-info
+    (channel-id (buff 32))
+    (participant-a principal)
+    (participant-b principal)
+  )
+  (map-get? payment-channels
+    (create-channel-key channel-id participant-a participant-b)
+  )
+)
+
+;; Returns channel metadata including creation time and transaction count
+(define-read-only (get-channel-metadata
+    (channel-id (buff 32))
+    (participant-a principal)
+    (participant-b principal)
+  )
+  (map-get? channel-metadata
+    (create-channel-key channel-id participant-a participant-b)
+  )
+)
+
+;; Checks if channel is in active dispute state
+(define-read-only (is-channel-in-dispute
+    (channel-id (buff 32))
+    (participant-a principal)
+    (participant-b principal)
+  )
+  (match (map-get? payment-channels
+    (create-channel-key channel-id participant-a participant-b)
+  )
+    channel (and
+      (> (get dispute-deadline channel) u0)
+      (< stacks-block-height (get dispute-deadline channel))
+    )
+    false
+  )
+)
+
+;; Returns current contract balance for transparency
+(define-read-only (get-contract-balance)
+  (stx-get-balance (as-contract tx-sender))
+)
+
+;; ADMINISTRATIVE FUNCTIONS
+
+;; Emergency fund recovery mechanism for critical situations
+;; Restricted to contract owner for protocol upgrades or migrations
+(define-public (emergency-withdraw (recipient principal))
+  (let ((contract-balance (stx-get-balance (as-contract tx-sender))))
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (asserts! (> contract-balance u0) ERR-INSUFFICIENT-FUNDS)
+
+    (try! (as-contract (stx-transfer? contract-balance tx-sender recipient)))
+    (ok contract-balance)
+  )
+)
